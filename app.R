@@ -9,15 +9,32 @@ library(bslib)
 library(ggplot2)
 # 2. UI ------------------------------------------------------------------
 sidebar_inputs <- sidebar(width = 340,
-  accordion(open = c("Count data", "Change to detect"),
+  accordion(open = c("Sampling unit", "Count data", "Change to detect"),
+    accordion_panel("Sampling unit",
+      radioButtons("method", NULL, choices = c("Quadrats along a transect" = "quadrat",
+        "Belt transect" = "belt"), inline = TRUE),
+      conditionalPanel("input.method == 'quadrat'",
+        numericInput("n_quad", "Quadrats per transect", value = 4, min = 1, max = 20),
+        numericInput("quad_size", "Quadrat size (m2)", value = 1, min = 0.01, step = 0.25),
+        radioButtons("positions", "Quadrat positions along the transect",
+          choices = c("Evenly spaced, same every survey" = "even",
+            "Random, new positions every survey" = "random"))),
+      conditionalPanel("input.method == 'belt'",
+        numericInput("belt_length", "Belt length (m)", value = 20, min = 1, step = 5),
+        numericInput("belt_width", "Belt width (m)", value = 1, min = 0.1, step = 0.5)),
+      uiOutput("area_text"),
+      numericInput("grad_ratio", "Gradient: density ratio between the two ends", value = 1,
+        min = 1, max = 50, step = 0.5),
+      helpText("1 = no gradient. 4 = one end has 4 times the density of the other. Only affects",
+        "results for quadrats at random positions; otherwise the gradient averages out.")),
     accordion_panel("Count data",
       numericInput("mean_count", "Mean count per transect", value = 16, min = 0.01, step = 1),
+      helpText("Counts and CV must come from the same sampling unit (same method and area)."),
       numericInput("cv", "CV of transect totals (SD / mean)", value = 0.9, min = 0, step = 0.05),
       sliderInput("rho", "Between-year correlation of fixed transects", min = 0, max = 0.99,
         value = 0.7, step = 0.05),
       helpText("Share of the transect-to-transect variation (log scale) that persists from year",
-        "to year. Only used for the fixed design."),
-      numericInput("n_quad", "Quadrats per transect (diagram only)", value = 4, min = 1, max = 20)),
+        "to year. Only used for the fixed design.")),
     accordion_panel("Change to detect",
       sliderInput("pct_decline", "Decline between two years (%)", min = 5, max = 90, value = 50,
         step = 5)),
@@ -36,9 +53,9 @@ sidebar_inputs <- sidebar(width = 340,
 tab_design <- nav_panel("Sampling design",
   card(card_header("One transect"),
     plotOutput("design_plot", height = "220px"),
-    markdown(paste("Counts from the **quadrats** on a transect are added up to give **one count",
-      "per transect**. The transect, not the quadrat, is the replicate. Each fixed **site** is",
-      "surveyed in two years.\n\n",
+    markdown(paste("Each transect gives **one count**: the sum of its **quadrats**, or",
+      "everything counted in the **belt**. The transect is the replicate, not the quadrat or a",
+      "section of belt. Each fixed **site** is surveyed in two years.\n\n",
       "- **Fixed transects:** the same permanent transects are resurveyed in both years, so each",
       "transect is compared with itself (paired).\n",
       "- **Random transects:** new random positions are chosen within the site each year",
@@ -57,13 +74,18 @@ tab_power <- nav_panel("Power",
 tab_assumptions <- nav_panel("Assumptions",
   card(card_body(markdown("
 ### Design assumptions
-- **The transect is the replicate.** Quadrats on one transect are not independent, so their
-  counts are added together. The CV you enter is for **transect totals**.
+- **The transect is the replicate.** Quadrats on one transect, or sections of one belt, are not
+  independent, so they are added together. The mean and CV you enter are for **transect
+  totals**.
+- **Mean and CV must match the sampling unit.** Values measured with 4 quadrats do not apply to
+  a belt (or to a different number or size of quadrats). A larger area searched usually gives a
+  higher mean and a lower CV, so fewer transects. The calculator does not convert between them.
 - **Transects are independent of each other** within a year: spaced far enough apart that
   neighbouring transects do not share the same patch, and placed at random (or systematically
   with a random start) within the site.
 - **Fixed design:** the same permanent transects are relocated accurately and surveyed in both
-  years, with the same number of quadrats, quadrat size and search effort.
+  years, with the same number of quadrats, quadrat size (or belt length and width) and search
+  effort.
 - **Random design:** new random positions each year, chosen independently of the previous
   year (not kept near old positions or targeted at good habitat).
 - **Constant detectability.** Observers, season, tide and visibility are similar between years,
@@ -71,6 +93,25 @@ tab_assumptions <- nav_panel("Assumptions",
 - **The site is fixed** and the result applies to that site. Each site has its own mean and CV;
   run the calculator per site (or for the most variable site).
 - **No zero-inflation** beyond what the CV implies (e.g. no unsuitable habitat inside the site).
+- **Quadrats:** quadrats sit at fixed spacing along the transect and every animal inside each
+  quadrat is counted.
+- **Belts:** the belt width is held constant (e.g. with a measuring bar), every animal inside
+  the belt is found, animals on the edge are counted by a consistent rule, and none are counted
+  twice.
+
+### Gradient along the transect
+- Strength is the **density ratio between the two ends** (1 = no gradient). Density changes by
+  the same percentage per metre along the transect (log-linear).
+- The gradient has the **same direction and strength on every transect and in both years**;
+  only overall density changes between years. Every transect spans the whole gradient, and
+  each quadrat's position along the transect is recorded.
+- The mean count you enter is for a transect **covered evenly from end to end**.
+- **Quadrats at random positions:** the gradient is estimated by Poisson regression of quadrat
+  counts on position (with a separate level for each transect in each year), and each transect
+  total is rescaled to what an evenly covered transect would have counted. The usual test is
+  then run on these adjusted totals.
+- **Evenly spaced quadrats or a full belt:** every transect samples the gradient in the same way,
+  so it averages out in the totals and does not change the sample size.
 
 ### Statistical assumptions
 - Transect counts follow a **Poisson-lognormal** distribution, so they are clumped
@@ -120,8 +161,17 @@ ui <- page_navbar(title = "Transect count sample-size calculator", sidebar = sid
 # 3. Server --------------------------------------------------------------
 server <- function(input, output, session) {
   output$design_plot <- renderPlot({
-    req(input$n_quad >= 1)
-    transect_diagram(input$n_quad)
+    req(input$n_quad >= 1, input$quad_size > 0, input$belt_length > 0, input$belt_width > 0,
+      input$grad_ratio >= 1)
+    transect_diagram(input$method, input$n_quad, input$quad_size, input$belt_length,
+      input$belt_width, input$grad_ratio, input$positions)
+  })
+  output$area_text <- renderUI({
+    req(input$n_quad >= 1, input$quad_size > 0, input$belt_length > 0, input$belt_width > 0)
+    area <- area_searched(input$method, input$n_quad, input$quad_size, input$belt_length,
+      input$belt_width)
+    helpText(paste0(signif(area, 3), " m2 searched per transect. Mean density = ",
+      signif(input$mean_count / area, 3), " per m2."))
   })
   output$precision_table <- renderTable({
     d_targets <- c(0.1, 0.2, 0.3, 0.5)
@@ -144,11 +194,15 @@ server <- function(input, output, session) {
     validate(need(length(n_grid) > 0, "Enter transect numbers of 2 or more."),
       need(length(input$designs) > 0, "Pick at least one design."),
       need(input$mean_count > 0, "Mean count must be above 0."),
-      need(input$cv >= 0, "CV cannot be negative."))
+      need(input$cv >= 0, "CV cannot be negative."),
+      need(input$grad_ratio >= 1, "Gradient ratio must be 1 or more."),
+      need(input$n_quad >= 1, "Enter at least 1 quadrat."))
+    unit <- unit_settings(input$method, input$n_quad, input$grad_ratio, input$positions)
     set.seed(input$seed)
     table_out <- withProgress(message = "Simulating", value = 0, {
       power_curve(n_grid, input$designs, input$pct_decline / 100, input$mean_count, input$cv,
-        input$rho, input$n_sim, input$alpha_level, input$check_type1, progress = incProgress)
+        input$rho, input$n_sim, input$alpha_level, input$check_type1, progress = incProgress,
+        unit = unit)
     })
     list(table = table_out, pct_decline = input$pct_decline, power_target = input$power_target,
       alpha_level = input$alpha_level, check_type1 = input$check_type1)
